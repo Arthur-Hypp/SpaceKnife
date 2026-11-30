@@ -35,12 +35,13 @@ from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QIcon,
                            QPainter, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout,
                                QLabel, QMenu, QMessageBox, QPushButton,
-                               QSizePolicy, QSystemTrayIcon, QVBoxLayout,
+                               QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 
 import control_client
 import datafeed
 import setup_client
+from file_changes import FileChangesPage, GrowthTable
 from setup_wizard import SetupWizard
 
 NOTE_DEFAULT = "只读监控 · 界面只写 runtime/，从不写库"
@@ -95,6 +96,26 @@ QPushButton#ghost {
 }
 QPushButton#ghost:hover { background: #F2F4F7; }
 QPushButton#ghost:pressed { background: #E9ECF1; }
+QPushButton#ghost:disabled { background: #F4F5F7; color: #6B7280; }
+QPushButton#ghost:focus { border-color: %(accent)s; }
+QPushButton#primary:focus { background: #1E40AF; }
+QTableWidget#storageTable {
+    background: %(card)s; alternate-background-color: #F7F8FA;
+    selection-background-color: #E8F0FE; selection-color: #173E8A;
+    border: 1px solid %(border)s;
+}
+QTableWidget#storageTable:focus { border-color: %(accent)s; }
+QTableWidget#storageTable::item { padding: 0 6px; }
+QTableWidget#storageTable::item:selected { background: #E8F0FE; color: #173E8A; }
+QTableWidget#storageTable QHeaderView::section {
+    background: #F1F3F6; color: #374151; padding: 6px;
+    border: 0; border-bottom: 1px solid %(border)s;
+}
+QLineEdit[readOnly="true"] {
+    background: %(card)s; color: %(text)s; padding: 6px 8px;
+    border: 1px solid %(border)s; border-radius: 4px;
+}
+QLineEdit[readOnly="true"]:focus { border-color: %(accent)s; }
 QMenu { background: %(card)s; border: 1px solid %(border)s; padding: 6px; }
 QMenu::item { padding: 7px 26px 7px 14px; border-radius: 6px; font-size: 13px; }
 QMenu::item:selected { background: #EFF4FF; color: #1D4ED8; }
@@ -226,72 +247,6 @@ class MetricCard(QFrame):
             self.badge.setVisible(True)
         else:
             self.badge.setVisible(False)
-
-
-class TopList(QWidget):
-    """Hand-painted rows: name / proportional bar / bytes. Avoids 30 widgets."""
-
-    ROW = 38
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.items = []
-        self.setMinimumHeight(self.ROW * 4)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-    def set_items(self, items) -> None:
-        self.items = list(items)
-        self.update()
-
-    def paintEvent(self, event):  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        w = self.width()
-
-        if not self.items:
-            p.setPen(QColor(MUT))
-            f = QFont(self.font())
-            f.setPixelSize(12)
-            p.setFont(f)
-            p.drawText(self.rect(), Qt.AlignCenter, "今天还没有归因事件")
-            return
-
-        name_font = QFont(self.font())
-        name_font.setPixelSize(13)
-        val_font = QFont(self.font())
-        val_font.setPixelSize(13)
-        sub_font = QFont(self.font())
-        sub_font.setPixelSize(11)
-
-        top = max((i.delta for i in self.items), default=1) or 1
-        row_h = min(46.0, max(30.0, self.height() / max(1, len(self.items))))
-        bar_x = w - 246
-        bar_w = 150.0
-        text_w = max(80, bar_x - 12)
-
-        for idx, item in enumerate(self.items):
-            y = idx * row_h
-            p.setFont(name_font)
-            p.setPen(QColor(TEXT))
-            name = QFontMetrics(name_font).elidedText(item.path, Qt.ElideMiddle, int(text_w))
-            p.drawText(QRectF(0, y, text_w, row_h), Qt.AlignVCenter | Qt.AlignLeft, name)
-
-            by = y + row_h / 2 - 3
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#EFF1F4"))
-            p.drawRoundedRect(QRectF(bar_x, by, bar_w, 6), 3, 3)
-            frac = float(item.delta) / float(top)
-            p.setBrush(QColor(RED))
-            p.drawRoundedRect(QRectF(bar_x, by, max(4.0, bar_w * frac), 6), 3, 3)
-
-            p.setFont(val_font)
-            p.setPen(QColor(RED))
-            p.drawText(QRectF(w - 84, y, 84, row_h / 2 + 2),
-                       Qt.AlignRight | Qt.AlignBottom, datafeed.size(item.delta))
-            p.setFont(sub_font)
-            p.setPen(QColor(MUT))
-            p.drawText(QRectF(w - 84, y + row_h / 2, 84, row_h / 2 - 6),
-                       Qt.AlignRight | Qt.AlignTop, "%s 条事件" % format(item.events, ","))
 
 
 class Sparkline(QWidget):
@@ -438,7 +393,17 @@ class Dashboard(QWidget):
 
     # ---------------- layout
     def _build(self) -> None:
-        root = QVBoxLayout(self)
+        stack_layout = QVBoxLayout(self)
+        stack_layout.setContentsMargins(0, 0, 0, 0)
+        self.pages = QStackedWidget(self)
+        stack_layout.addWidget(self.pages)
+        self.overview = QWidget()
+        self.file_changes = FileChangesPage()
+        self.file_changes.back_requested.connect(self._show_overview)
+        self.pages.addWidget(self.overview)
+        self.pages.addWidget(self.file_changes)
+
+        root = QVBoxLayout(self.overview)
         root.setContentsMargins(20, 18, 20, 16)
         root.setSpacing(14)
 
@@ -489,17 +454,27 @@ class Dashboard(QWidget):
         ll.setContentsMargins(16, 14, 16, 12)
         ll.setSpacing(8)
         lhead = QHBoxLayout()
-        lt = QLabel("今日增长 Top 10")
+        lt = QLabel("今日目录增长 Top 10")
         lt.setObjectName("cardTitle")
-        lsub = QLabel("按一级目录聚合")
-        lsub.setObjectName("hint")
-        self.top_hint = lsub
+        self.btn_file_changes = QPushButton("查看增长明细")
+        self.btn_file_changes.setObjectName("primary")
+        self.btn_file_changes.setEnabled(False)
+        self.btn_file_changes.clicked.connect(self._open_file_changes)
         lhead.addWidget(lt)
         lhead.addStretch(1)
-        lhead.addWidget(lsub)
+        lhead.addWidget(self.btn_file_changes)
         ll.addLayout(lhead)
-        self.toplist = TopList()
+        self.toplist = GrowthTable()
+        self.toplist.activated.connect(self._open_file_changes)
+        self.toplist.hide()
         ll.addWidget(self.toplist, 1)
+        self.top_empty = QLabel("正在读取目录增长…")
+        self.top_empty.setAlignment(Qt.AlignCenter)
+        ll.addWidget(self.top_empty, 1)
+        self.top_hint = QLabel("双击目录或按 Enter 查看")
+        self.top_hint.setStyleSheet("color:%s;" % SUB)
+        self.top_hint.hide()
+        ll.addWidget(self.top_hint)
         body.addWidget(left, 3)
 
         right = QVBoxLayout()
@@ -574,11 +549,23 @@ class Dashboard(QWidget):
         foot.addWidget(self.btn_pause)
 
         self.btn_scan = QPushButton("立即扫描")
-        self.btn_scan.setObjectName("primary")
+        self.btn_scan.setObjectName("ghost")
         self.btn_scan.clicked.connect(self._ask_scan)
         foot.addWidget(self.btn_scan)
 
         root.addLayout(foot)
+
+    def _open_file_changes(self) -> None:
+        directory = self.toplist.selected_directory()
+        if self.dash is None or not directory:
+            return
+        self.pages.setCurrentWidget(self.file_changes)
+        self.file_changes.open_directory(self.dash.db_path, self.dash.refreshed.date(), directory)
+
+    def _show_overview(self) -> None:
+        self.pages.setCurrentWidget(self.overview)
+        if self.toplist.isVisible():
+            self.toplist.setFocus()
 
     # ---------------- data
     def refresh(self) -> None:
@@ -652,9 +639,6 @@ class Dashboard(QWidget):
                 "新增 %s · 移出 %s"
                 % (datafeed.size(d.today.added), datafeed.size(abs(d.today.removed))),
                 color=net_color)
-        self.top_hint.setText("%s 条事件 · 按一级目录聚合"
-                              % format(d.today.events, ","))
-
         if d.snapshot.scanning:
             self.card_snap.set(
                 "扫描中",
@@ -681,6 +665,17 @@ class Dashboard(QWidget):
             color=TEXT if usn_ok else AMBER)
 
         self.toplist.set_items(d.top)
+        has_growth = bool(d.top)
+        self.toplist.setVisible(has_growth)
+        self.top_hint.setVisible(has_growth)
+        self.btn_file_changes.setEnabled(has_growth)
+        self.top_empty.setVisible(not has_growth)
+        if d.pending:
+            self.top_empty.setText("等待首次扫描与差分")
+        elif d.error:
+            self.top_empty.setText("暂时无法读取目录增长")
+        else:
+            self.top_empty.setText("今天暂无已归因的目录增长")
 
         while self.alert_box.count():
             item = self.alert_box.takeAt(0)
