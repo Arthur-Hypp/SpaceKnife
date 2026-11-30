@@ -19,6 +19,7 @@ import json
 import os
 import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -240,6 +241,23 @@ class DirGrowth:
     events: int
 
 
+@dataclass(frozen=True)
+class FileChange:
+    path: str
+    delta: int
+    operation: str
+    window_start: str
+    window_end: str
+    usn_local: str
+
+
+@dataclass(frozen=True)
+class FileChangeBatch:
+    rows: list[FileChange]
+    has_more: bool
+    last_event_id: int
+
+
 @dataclass
 class Snapshot:
     ts: str = ""
@@ -330,6 +348,45 @@ def _q(conn, sql, params=(), default=None):
         return conn.execute(sql, params).fetchall()
     except sqlite3.Error:
         return [] if default is None else default
+
+
+def _matching_usn_time(utc: str, start: str, end: str) -> str:
+    if not (utc and start and end):
+        return ""
+    try:
+        instant = dt.datetime.fromisoformat(utc.replace("Z", "+00:00"))
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=dt.timezone.utc)
+        local = instant.astimezone().replace(tzinfo=None)
+        # Older links were made by file ID alone, even across scan windows.
+        if dt.datetime.fromisoformat(start) <= local <= dt.datetime.fromisoformat(end):
+            return local.isoformat(sep=" ", timespec="seconds")
+    except (ValueError, OverflowError, OSError):
+        pass
+    return ""
+
+
+def load_file_changes(db: Path, directory: str, day: dt.date, offset: int,
+                      limit: int, last_event_id: int | None) -> FileChangeBatch:
+    """Read a page from the same directory and day used by the ranking."""
+    with closing(connect(db)) as conn:
+        conn.execute("BEGIN")
+        if last_event_id is None:
+            last_event_id = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM change_event").fetchone()[0]
+        # P1-only databases predate the optional USN evidence column.
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(change_event)")}
+        usn = "usn_time_utc" if "usn_time_utc" in columns else "NULL"
+        records = conn.execute(f"""
+            SELECT path, delta_bytes, op, window_start, window_end, {usn}
+            FROM change_event
+            WHERE top_dir=? AND substr(ts_local,1,10)=? AND id<=?
+            ORDER BY delta_bytes DESC, id DESC LIMIT ? OFFSET ?
+        """, (directory, day.isoformat(), last_event_id, limit + 1, offset)).fetchall()
+    rows = [FileChange(path or "", int(delta or 0), op or "", start or "", end or "",
+                       _matching_usn_time(utc, start, end))
+            for path, delta, op, start, end, utc in records[:limit]]
+    return FileChangeBatch(rows, len(records) > limit, last_event_id)
 
 
 def _live_capacity(volume: str) -> Capacity | None:
@@ -445,8 +502,8 @@ def load(db: Path | None = None, now: dt.datetime | None = None) -> Dashboard:
                 dash.today.added += total
 
         rows = _q(conn, "SELECT top_dir, SUM(delta_bytes) AS b, COUNT(*) FROM change_event "
-                        "WHERE substr(ts_local,1,10)=? AND delta_bytes > 0 AND top_dir IS NOT NULL "
-                        "GROUP BY top_dir ORDER BY b DESC LIMIT 10", (day,))
+                        "WHERE substr(ts_local,1,10)=? AND delta_bytes > 0 AND top_dir <> '' "
+                        "GROUP BY top_dir ORDER BY b DESC, top_dir LIMIT 10", (day,))
         dash.top = [DirGrowth(p, int(b or 0), int(n or 0)) for p, b, n in rows]
 
         rows = _q(conn, "SELECT ts_local, level, kind, message FROM alert "
