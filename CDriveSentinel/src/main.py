@@ -32,6 +32,7 @@ import math
 import os
 import queue
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -788,13 +789,23 @@ def cmd_daemon(cfg, paths, args):
                 if (now_local.hour >= daily_report_hour and
                         last_report_day != yesterday):
                     try:
-                        out = report.write_report(
-                            conn, cfg, paths, yesterday, None, None, report_top)
-                        report.write_portal(conn, cfg, paths)
-                        last_report_day = yesterday
-                        db.set_state(conn, "report.last_auto_day", yesterday)
-                        log("daily report auto-generated for %s (html=%s)" %
-                            (yesterday, out["html_path"]))
+                        if not day_has_data(conn, yesterday):
+                            # First boot after a multi-day gap: the machine was
+                            # off yesterday, so a report would be an empty shell
+                            # (it used to end up in the portal and the login
+                            # popup). Record the day and skip the file.
+                            last_report_day = yesterday
+                            db.set_state(conn, "report.last_auto_day", yesterday)
+                            log("daily report skipped for %s: no heartbeat or "
+                                "diff window that day (machine was off)" % yesterday)
+                        else:
+                            out = report.write_report(
+                                conn, cfg, paths, yesterday, None, None, report_top)
+                            report.write_portal(conn, cfg, paths)
+                            last_report_day = yesterday
+                            db.set_state(conn, "report.last_auto_day", yesterday)
+                            log("daily report auto-generated for %s (html=%s)" %
+                                (yesterday, out["html_path"]))
                     except Exception as exc:
                         log("daily report FAILED (daemon continues): %s: %s" %
                             (type(exc).__name__, exc))
@@ -957,8 +968,140 @@ def popup_is_due(marked_day, today_str):
     return (marked_day or "") != today_str
 
 
+def popup_pick_day(days, today_str, max_gap_days=7):
+    """Newest finished day (< today) that still sits inside the gap window.
+
+    "Yesterday" is only the right target when the machine was on yesterday.
+    After a multi-day gap (PC shut down on the 24th, booted again on the 27th)
+    yesterday has no heartbeats, so a "yesterday" report is an empty shell.
+    Given every day that actually collected data, pick the newest one before
+    today; days older than *max_gap_days* are stale and ignored.
+
+    Pure and testable: the caller supplies the candidate day strings.
+    """
+    try:
+        today = datetime.datetime.strptime(today_str, "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        return None
+    earliest = today - datetime.timedelta(days=int(max_gap_days))
+    for raw in sorted(set(days or ()), reverse=True):
+        try:
+            day = datetime.datetime.strptime(raw, "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            continue
+        if day >= today:
+            continue            # today is not finished yet
+        if day < earliest:
+            break               # sorted newest-first: everything else is older
+        return raw
+    return None
+
+
+def popup_active_days(conn, today_str, max_gap_days=7):
+    """Days inside the gap window that actually have collected data.
+
+    Heartbeats prove the machine was on; a completed diff window proves the
+    ledger was written. Either is enough to make a report non-empty.
+    """
+    try:
+        today = datetime.datetime.strptime(today_str, "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        return []
+    start = (today - datetime.timedelta(days=int(max_gap_days))).strftime("%Y-%m-%d")
+    end = today.strftime("%Y-%m-%d")
+    try:
+        rows = conn.execute(
+            """SELECT DISTINCT substr(ts_local,1,10) FROM volume_heartbeat
+               WHERE ts_local >= ? AND ts_local < ?
+               UNION
+               SELECT DISTINCT substr(ts_local,1,10) FROM diff_run
+               WHERE ts_local >= ? AND ts_local < ?""",
+            (start + " 00:00:00", end + " 00:00:00",
+             start + " 00:00:00", end + " 00:00:00")).fetchall()
+    except sqlite3.Error:
+        return []
+    return [r[0] for r in rows if r and r[0]]
+
+
+def day_has_data(conn, day):
+    """True when *day* (YYYY-MM-DD) has a heartbeat or a completed window.
+
+    Used by the daemon before writing the 08:00 whole-day edition: on the first
+    boot after a multi-day gap "yesterday" collected nothing, and a report for
+    it would only be an empty shell in the portal and the login popup.
+    """
+    try:
+        nxt = (datetime.date.fromisoformat(day)
+               + datetime.timedelta(days=1)).isoformat()
+    except (ValueError, TypeError):
+        return False
+    try:
+        return conn.execute(
+            """SELECT 1 FROM volume_heartbeat WHERE ts_local >= ? AND ts_local < ?
+               UNION ALL
+               SELECT 1 FROM diff_run WHERE ts_local >= ? AND ts_local < ?
+               LIMIT 1""",
+            (day + " 00:00:00", nxt + " 00:00:00",
+             day + " 00:00:00", nxt + " 00:00:00")).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def popup_report_is_empty(day, paths):
+    """True when the report on disk for *day* says there was no heartbeat.
+
+    The daemon still writes a "yesterday" report on the first boot after a
+    multi-day gap, and that file is an empty shell ("区间内无心跳数据"). The
+    on-disk fallback must not mistake it for a real report.
+    """
+    for name in ("%s.txt" % day, "%s.html" % day):
+        p = paths["reports"] / name
+        if not p.is_file():
+            continue
+        try:
+            body = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        return "区间内无心跳数据" in body
+    return False
+
+
+def popup_newest_report_day(paths, today_str):
+    """Newest non-empty `YYYY-MM-DD.html` already on disk before today.
+
+    Last-resort fallback when the gap exceeds the window: an older but real
+    report beats opening (or generating) an empty one.
+    """
+    best = []
+    try:
+        candidates = list(paths["reports"].glob("*.html"))
+    except OSError:
+        return None
+    for p in candidates:
+        stem = p.stem
+        if len(stem) != 10 or stem >= today_str:
+            continue
+        try:
+            datetime.datetime.strptime(stem, "%Y-%m-%d")
+        except ValueError:
+            continue
+        best.append(stem)
+    for stem in sorted(set(best), reverse=True):
+        if not popup_report_is_empty(stem, paths):
+            return stem
+    return None
+
+
 def cmd_open_report(cfg, paths, args):
-    """Login-time one-shot: open YESTERDAY's HTML report in the default browser.
+    """Login-time one-shot: open the last active day's HTML report.
+
+    Normally that is yesterday (every boot used to assume the machine ran
+    yesterday). After a multi-day gap -- shut down on the 24th, booted on the
+    27th -- yesterday holds no data and its report is an empty shell, so the
+    popup walks back to the newest day that actually collected heartbeats or a
+    completed diff window (bounded by daily_popup_max_gap_days, default 7).
+    If even that window is empty, the newest report already on disk is used
+    instead of generating an empty one.
 
     This is deliberately a separate CLI command (and a separate scheduled
     task) from the resident daemon: the daemon runs elevated, and launching a
@@ -974,6 +1117,7 @@ def cmd_open_report(cfg, paths, args):
         log("open-report: database not found: %s" % paths["db"])
         return 2
     today_str, yesterday = popup_target_day()
+    max_gap = int(cfg.get("daily_popup_max_gap_days", 7) or 7)
     conn = db.connect(paths["db"])
     try:
         db.init_schema(conn)
@@ -982,16 +1126,41 @@ def cmd_open_report(cfg, paths, args):
             log("open-report: already popped today (%s), skip" % today_str)
             return 0
 
-        html = paths["reports"] / ("%s.html" % yesterday)
+        active = popup_active_days(conn, today_str, max_gap)
+        target = popup_pick_day(active, today_str, max_gap)
+        if target and target != yesterday:
+            log("open-report: machine was not on yesterday; last active day "
+                "with data is %s (gap %d days), opening that day"
+                % (target, (datetime.date.fromisoformat(today_str)
+                            - datetime.date.fromisoformat(target)).days))
+        if not target:
+            target = popup_newest_report_day(paths, today_str)
+            if target:
+                log("open-report: no data in the last %d days; falling back to "
+                    "the newest report on disk (%s)" % (max_gap, target))
+        if not target:
+            # Nothing was ever collected (fresh install) or every day in the
+            # window is empty. Opening an empty report is exactly the bug this
+            # command is meant to avoid, so skip and record the day.
+            if not args.dry_run:
+                db.set_state(conn, "report.popup_day", today_str)
+                conn.commit()
+            log("open-report: no usable report day within %d days and none on "
+                "disk; skipped%s (marker avoids retry churn)" % (
+                    max_gap, "" if args.dry_run else ", marker written"))
+            return 0
+
+        html = paths["reports"] / ("%s.html" % target)
         if html.is_file():
             log("open-report: reuse existing report %s" % html.name)
         else:
             # Early logon (before the daemon's daily_report_hour) can happen
-            # before yesterday's report exists. Generate it on demand here;
-            # yesterday is already closed, so its data is final.
+            # before that day's report exists, or the machine was off for the
+            # whole next morning. Generate it on demand here; a past day is
+            # already closed, so its data is final.
             log("open-report: %s missing, generating on demand ..." % html.name)
             out = report.write_report(
-                conn, cfg, paths, yesterday, None, None,
+                conn, cfg, paths, target, None, None,
                 int(cfg.get("daily_report_top", 20)), make_html=True)
             html = out["html_path"]
             if not html or not html.is_file():
@@ -2330,6 +2499,39 @@ def cmd_selftest(cfg, paths, args):
           and popup_is_due("2026-11-23", "2026-11-24") is True
           and popup_is_due("2026-11-24", "2026-11-24") is False,
           "empty/other-day due, same-day skip")
+
+    # Gap logic: after a multi-day shutdown the popup must show the last day
+    # that actually had data, not an empty "yesterday".
+    check("P3 popup gap: yesterday with data wins",
+          popup_pick_day(["2026-11-22", "2026-11-23"], "2026-11-24") == "2026-11-23",
+          "newest day before today")
+    check("P3 popup gap: 3-day gap targets the shutdown day",
+          popup_pick_day(["2026-11-24", "2026-11-27"], "2026-11-27") == "2026-11-24",
+          "27th boot after 24th shutdown")
+    check("P3 popup gap: today is never a target",
+          popup_pick_day(["2026-11-24", "2026-11-25"], "2026-11-25") == "2026-11-24",
+          "today excluded")
+    check("P3 popup gap: window boundary 7 days kept, 8 days dropped",
+          popup_pick_day(["2026-11-19"], "2026-11-26", 7) == "2026-11-19"
+          and popup_pick_day(["2026-11-18"], "2026-11-26", 7) is None,
+          "7 in, 8 out")
+    check("P3 popup gap: empty / malformed candidates -> None",
+          popup_pick_day([], "2026-11-26") is None
+          and popup_pick_day(["oops"], "2026-11-26") is None,
+          "no candidates, no crash")
+    today_s = datetime.datetime.now().strftime("%Y-%m-%d")
+    check("P3 popup gap: day_has_data sees a used day, not an untouched one",
+          day_has_data(conn, today_s) is True
+          and day_has_data(conn, "2020-01-01") is False,
+          "today has heartbeats; 2020-01-01 has none")
+    empty_day = "2019-12-31"
+    (sp["reports"] / (empty_day + ".txt")).write_text(
+        "卷概览：区间内无心跳数据。\n", encoding="utf-8")
+    (sp["reports"] / (empty_day + ".html")).write_text("<html></html>", encoding="utf-8")
+    check("P3 popup gap: an empty report is recognised and skipped on disk",
+          popup_report_is_empty(empty_day, sp) is True
+          and popup_newest_report_day(sp, today_s) != empty_day,
+          "empty shell not chosen as fallback")
 
     # ---- rolling report: the "today" edition the dashboard opens ----
     today = datetime.datetime.now().strftime("%Y-%m-%d")

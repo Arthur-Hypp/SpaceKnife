@@ -204,10 +204,15 @@ DEFAULT_CONFIG = {
     "daily_report_hour": 8,
     "daily_report_top": 20,
     "daily_popup_enabled": True,
+    # A login popup normally shows yesterday's report. If the PC stayed off for
+    # several days, yesterday has no data and its report is empty, so the popup
+    # walks back to the newest day that actually collected data -- within this
+    # many days. Must stay <= retention_days, otherwise the older days are gone.
+    "daily_popup_max_gap_days": 7,
     # Rewrite today's report (midnight -> now) after every snapshot so the
     # dashboard's "open report" button opens today, not yesterday. The whole-day
     # edition still overwrites the same file at daily_report_hour the next day;
-    # the CLI popup keeps opening yesterday.
+    # the CLI popup opens the last active day.
     "rolling_report_enabled": True,
     "wiztree": {
         "exe": "tools/WizTree64.exe",

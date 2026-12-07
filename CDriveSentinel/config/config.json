@@ -34,6 +34,7 @@
   "daily_report_hour": 8,
   "daily_report_top": 20,
   "daily_popup_enabled": true,
+  "daily_popup_max_gap_days": 7,
   "wiztree": {
     "exe": "tools/WizTree64.exe",
     "note": "P1 diffs by NTFS file ID; WizTree CSV has no FRN column, so P1 uses the built-in scanner."
