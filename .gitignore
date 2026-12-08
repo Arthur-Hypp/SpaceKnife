@@ -254,3 +254,15 @@ CDriveSentinel/dist/
 *.spec.bak
 # Keep the hand-written build spec (override GitHub's generic *.spec rule)
 !CDriveSentinel/CDriveSentinel.spec
+
+# PyInstaller rotated backups (build.py renames old build/ to build.prev-<timestamp>)
+CDriveSentinel/build.prev-*/
+
+# Local scratch dirs: debug scripts, UI screenshots, temp logs
+.tmp-ui/
+.tmp-dw/
+.tmp-*.log
+.tmp-*/
+
+# ACL permission backups & reports (machine-specific, never commit)
+acl-recovery/
