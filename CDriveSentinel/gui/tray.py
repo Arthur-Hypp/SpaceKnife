@@ -29,8 +29,8 @@ from pathlib import Path
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from PySide6.QtCore import (QObject, QRectF, QRunnable, QSettings, QSharedMemory,
-                            Qt, QThreadPool, QTimer, QUrl, Signal)
+from PySide6.QtCore import (QEvent, QModelIndex, QObject, QRectF, QRunnable, QSettings,
+                            QSharedMemory, Qt, QThreadPool, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QIcon,
                            QPainter, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout,
@@ -384,6 +384,7 @@ class Dashboard(QWidget):
         self._pool.setMaxThreadCount(1)
 
         self._build()
+        QApplication.instance().installEventFilter(self)
         self.refresh()
 
         self._timer = QTimer(self)
@@ -459,7 +460,7 @@ class Dashboard(QWidget):
         self.btn_file_changes = QPushButton("查看增长明细")
         self.btn_file_changes.setObjectName("primary")
         self.btn_file_changes.setEnabled(False)
-        self.btn_file_changes.clicked.connect(self._open_file_changes)
+        self.btn_file_changes.clicked.connect(lambda: self._open_file_changes())
         lhead.addWidget(lt)
         lhead.addStretch(1)
         lhead.addWidget(self.btn_file_changes)
@@ -555,10 +556,29 @@ class Dashboard(QWidget):
 
         root.addLayout(foot)
 
-    def _open_file_changes(self) -> None:
-        directory = self.toplist.selected_directory()
-        if self.dash is None or not directory:
+    def eventFilter(self, watched, event):  # noqa: N802
+        if (event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton
+                and isinstance(watched, QWidget) and watched.window() is self):
+            # Resolve the original hit even if Qt propagates the press to a parent.
+            target = self.childAt(self.mapFromGlobal(event.globalPosition().toPoint())) or self
+            if (self.pages.currentWidget() is self.overview
+                    and target is not self.btn_file_changes
+                    and target is not self.toplist and not self.toplist.isAncestorOf(target)):
+                self.toplist.selectionModel().clear()
+
+            focus = self.focusWidget()
+            if (focus is not None and focus is not target and not focus.isAncestorOf(target)
+                    and not (target.isEnabled() and target.focusPolicy() & Qt.ClickFocus)):
+                focus.clearFocus()
+        return super().eventFilter(watched, event)
+
+    def _open_file_changes(self, index: QModelIndex | None = None) -> None:
+        if self.dash is None or not self.dash.top:
             return
+        if index is None:
+            directory = self.toplist.selected_directory() or self.dash.top[0].path
+        else:
+            directory = index.siblingAtColumn(0).data()
         self.pages.setCurrentWidget(self.file_changes)
         self.file_changes.open_directory(self.dash.db_path, self.dash.refreshed.date(), directory)
 

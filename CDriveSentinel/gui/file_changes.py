@@ -53,8 +53,20 @@ class GrowthTable(StorageTable):
         self._items = []
 
     def selected_directory(self) -> str:
-        item = self.item(self.currentRow(), 0)
-        return item.text() if item else ""
+        rows = self.selectionModel().selectedRows()
+        return rows[0].data() if rows else ""
+
+    def mousePressEvent(self, event):  # noqa: N802
+        super().mousePressEvent(event)
+        if event.button() == Qt.LeftButton and not self.indexAt(event.position().toPoint()).isValid():
+            self.selectionModel().clear()
+            self.clearFocus()
+
+    def focusInEvent(self, event):  # noqa: N802
+        super().focusInEvent(event)
+        if (event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)
+                and self.rowCount() and not self.currentIndex().isValid()):
+            self.setCurrentCell(0, 0)
 
     def set_items(self, items: list[datafeed.DirGrowth]) -> None:
         if items == self._items:
@@ -63,17 +75,19 @@ class GrowthTable(StorageTable):
         scroll = self.verticalScrollBar().value()
         self._items = list(items)
         self.setRowCount(len(items))
-        selected_row = 0
+        selected_row = None
         for row, item in enumerate(items):
             self.setItem(row, 0, _new_cell(item.path))
             self.setItem(row, 1, _new_cell(datafeed.size(item.delta, True), Qt.AlignRight))
             self.setItem(row, 2, _new_cell(f"{item.events:,}", Qt.AlignRight))
             if item.path == selected:
                 selected_row = row
-        if items:
+        self.verticalScrollBar().setValue(scroll)
+        if selected_row is not None:
             self.setCurrentCell(selected_row, 0)
-            self.verticalScrollBar().setValue(scroll)
             self.scrollToItem(self.item(selected_row, 0))
+        else:
+            self.selectionModel().clear()
 
 
 _OPERATION_NAMES = {
