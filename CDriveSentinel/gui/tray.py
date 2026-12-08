@@ -460,7 +460,7 @@ class Dashboard(QWidget):
         self.btn_file_changes = QPushButton("查看增长明细")
         self.btn_file_changes.setObjectName("primary")
         self.btn_file_changes.setEnabled(False)
-        self.btn_file_changes.clicked.connect(lambda: self._open_file_changes())
+        self.btn_file_changes.clicked.connect(self._open_selected_file_changes)
         lhead.addWidget(lt)
         lhead.addStretch(1)
         lhead.addWidget(self.btn_file_changes)
@@ -571,6 +571,9 @@ class Dashboard(QWidget):
                     and not (target.isEnabled() and target.focusPolicy() & Qt.ClickFocus)):
                 focus.clearFocus()
         return super().eventFilter(watched, event)
+
+    def _open_selected_file_changes(self) -> None:
+        self._open_file_changes()
 
     def _open_file_changes(self, index: QModelIndex | None = None) -> None:
         if self.dash is None or not self.dash.top:
