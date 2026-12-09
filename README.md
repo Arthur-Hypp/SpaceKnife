@@ -8,11 +8,16 @@
 
 ## GUI｜用托盘查看 C 盘变化
 
-1. 下载并运行 [Windows 安装包](CDriveSentinel/dist/CDriveSentinel-0.3.5-Setup.exe)。如果使用 [GitHub Releases](https://github.com/Arthur-Hypp/SpaceKnife/releases) 的 Windows ZIP，先完整解压，再双击 `setup.cmd`。
+1. 下载 [Windows 安装包](CDriveSentinel/dist/CDriveSentinel-0.3.5-Setup.exe)，在文件资源管理器中打开。如果使用 [GitHub Releases](https://github.com/Arthur-Hypp/SpaceKnife/releases) 的 Windows ZIP，先完整解压，再双击 `setup.cmd`。
 2. 按提示授权安装。在首次设置中选择监控整盘或仅监控自己的用户文件夹，并选择历史记录占用档位。
 3. 从任务栏右下角打开 **C 盘哨兵**。也可以从安装目录打开 `SentinelTray.exe`。面板会显示剩余空间、今日增长、文件变化、近 7 天趋势和告警。
 
 首次扫描建立基线，后续扫描才会显示文件增减。「立即扫描」会通知后台采集进程执行一次扫描，「打开日报」会在浏览器中打开报告。
+
+### 安装遇到问题
+
+- **SmartScreen 显示「发布者未知」**。仓库中的 0.3.5 安装包未做数字签名。运行前请确认文件来自本项目，并优先选择有有效签名的发行包。[Microsoft SmartScreen 说明](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+- **创建 `Temp\is-*.tmp` 失败（Error 5）**。这是安装器启动时解包到 Windows 临时目录失败。可改用 Windows ZIP，完整解压后从文件资源管理器双击 `setup.cmd`。已安装的用户可直接打开安装目录中的 `SentinelTray.exe`。
 
 ## CLI｜用 PowerShell 扫描和生成报告
 
