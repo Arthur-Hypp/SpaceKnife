@@ -19,6 +19,7 @@ import json
 import os
 import sqlite3
 import sys
+import zlib
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -256,6 +257,7 @@ class FileChangeBatch:
     rows: list[FileChange]
     has_more: bool
     last_event_id: int
+    snapshot_id: int
 
 
 @dataclass
@@ -366,27 +368,63 @@ def _matching_usn_time(utc: str, start: str, end: str) -> str:
     return ""
 
 
+def _inventory_frn(value: str | None) -> int | None:
+    """Convert an event's file reference to the inventory's signed key."""
+    if not value:
+        return None
+    text = value.strip().lower()
+    if text.startswith("p:"):
+        return (1 << 62) | (zlib.crc32(text.encode("utf-8", "surrogatepass")) << 16)
+    try:
+        number = int(text, 16 if text.startswith("0x") else 10)
+    except ValueError:
+        return None
+    if -(1 << 63) <= number < (1 << 64):
+        return number - (1 << 64) if number >= (1 << 63) else number
+    return None
+
+
 def load_file_changes(db: Path, directory: str, day: dt.date, offset: int,
-                      limit: int, last_event_id: int | None) -> FileChangeBatch:
-    """Read a page from the same directory and day used by the ranking."""
+                      limit: int, last_event_id: int | None,
+                      snapshot_id: int | None = None) -> FileChangeBatch:
+    """Page through positive events for files still in the ranked directory."""
     with closing(connect(db)) as conn:
         conn.execute("BEGIN")
+        inventory = conn.execute("SELECT value FROM runtime_state "
+                                 "WHERE key='inventory.snapshot_id'").fetchone()
+        current_snapshot = int(inventory[0]) if inventory else 0
+        if not current_snapshot:
+            return FileChangeBatch([], False, 0, 0)
+        if snapshot_id is not None and current_snapshot != snapshot_id:
+            # The set of surviving files may have shifted since the last page.
+            offset, last_event_id = 0, None
         if last_event_id is None:
             last_event_id = conn.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM change_event").fetchone()[0]
+                "SELECT COALESCE(MAX(id), 0) FROM change_event "
+                "WHERE curr_snapshot_id<=?", (current_snapshot,)).fetchone()[0]
         # P1-only databases predate the optional USN evidence column.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(change_event)")}
-        usn = "usn_time_utc" if "usn_time_utc" in columns else "NULL"
+        usn = "e.usn_time_utc" if "usn_time_utc" in columns else "NULL"
+        conn.create_function("inventory_frn", 1, _inventory_frn, deterministic=True)
         records = conn.execute(f"""
-            SELECT path, delta_bytes, op, window_start, window_end, {usn}
-            FROM change_event
-            WHERE top_dir=? AND substr(ts_local,1,10)=? AND id<=?
-            ORDER BY delta_bytes DESC, id DESC LIMIT ? OFFSET ?
-        """, (directory, day.isoformat(), last_event_id, limit + 1, offset)).fetchall()
+            SELECT rtrim(d.path, char(92)) || char(92) || f.name,
+                   e.delta_bytes, e.op, e.window_start, e.window_end, {usn}
+            FROM change_event e
+            JOIN file_state f ON f.frn=inventory_frn(e.frn)
+            JOIN dir_path d ON d.id=f.dir_id
+            WHERE e.top_dir=:directory AND substr(e.ts_local,1,10)=:day
+              AND e.id<=:last_event_id AND e.curr_snapshot_id<=:snapshot_id
+              AND e.delta_bytes>0 AND f.is_dir=0 AND f.name<>''
+              AND (d.path=:directory OR substr(d.path,1,length(:prefix))=:prefix)
+            ORDER BY e.delta_bytes DESC, e.id DESC LIMIT :limit OFFSET :offset
+        """, {"directory": directory, "day": day.isoformat(),
+              "last_event_id": last_event_id, "snapshot_id": current_snapshot,
+              "prefix": directory.rstrip("\\") + "\\", "limit": limit + 1,
+              "offset": offset}).fetchall()
     rows = [FileChange(path or "", int(delta or 0), op or "", start or "", end or "",
                        _matching_usn_time(utc, start, end))
             for path, delta, op, start, end, utc in records[:limit]]
-    return FileChangeBatch(rows, len(records) > limit, last_event_id)
+    return FileChangeBatch(rows, len(records) > limit, last_event_id, current_snapshot)
 
 
 def _live_capacity(volume: str) -> Capacity | None:

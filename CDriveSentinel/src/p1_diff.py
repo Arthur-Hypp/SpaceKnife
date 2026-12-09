@@ -353,6 +353,8 @@ def adopt_stage(conn, snapshot_id, scope_hash, batch=200000):
     nearly-full C: would fail it with SQLITE_FULL. Chunked, the WAL stays in
     the low megabytes.
     """
+    import p1_db as db
+    db.set_state(conn, "inventory.snapshot_id", 0)
     conn.execute("DELETE FROM file_state")
     conn.commit()
     last, files = None, 0
@@ -521,8 +523,8 @@ def merge_inventory(conn, cfg, paths, curr_id, log=lambda msg: None):
         added = conn.execute(INSERT_NEW, (curr_id,)).rowcount or 0
         changed = conn.execute(REPLACE_CHANGED, (curr_id,)).rowcount or 0
         removed = conn.execute(DELETE_GONE, (curr_id,)).rowcount or 0
-        conn.commit()
         after = conn.execute("SELECT COUNT(*) FROM file_state").fetchone()[0]
+        # Publish the new inventory and its snapshot ID in the same commit.
         _set_baseline(conn, curr_id, scope_hash, after)
         _drop_stage(conn, curr_id)
     except Exception:

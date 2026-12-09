@@ -156,10 +156,11 @@ def _locate_path(signals: _QuerySignals, request: int, text: str) -> None:
 
 
 def _read_page(signals: _QuerySignals, request: int, db: Path, directory: str,
-               day: date, page: int, last_event_id: int | None) -> None:
+               day: date, page: int, last_event_id: int | None,
+               snapshot_id: int | None) -> None:
     try:
         result = datafeed.load_file_changes(db, directory, day, page * _PAGE_SIZE,
-                                            _PAGE_SIZE, last_event_id)
+                                            _PAGE_SIZE, last_event_id, snapshot_id)
     except Exception as exc:
         result = str(exc) or type(exc).__name__
     signals.finished.emit(request, result)
@@ -176,6 +177,7 @@ class FileChangesPage(QWidget):
         self._request = 0
         self._page = 0
         self._last_event_id = None
+        self._snapshot_id = None
         self._rows: list[datafeed.FileChange] = []
 
         layout = QVBoxLayout(self)
@@ -196,7 +198,7 @@ class FileChangesPage(QWidget):
         self.table = StorageTable(("文件路径", "空间变化", "操作", "时间与来源"),
                                   (115, 86, 252), "当前目录的文件变化")
         self.table.horizontalHeaderItem(1).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.table.setAccessibleDescription("按分配空间变化从大到小排列，包含增长、释放和零字节变化")
+        self.table.setAccessibleDescription("显示最近一次完整扫描中仍在此目录的文件增长，按增长量从大到小排列")
         self.table.itemSelectionChanged.connect(self._show_selection)
         layout.addWidget(self.table, 1)
 
@@ -251,6 +253,7 @@ class FileChangesPage(QWidget):
     def open_directory(self, db: Path, day: date, directory: str) -> None:
         self._db, self._day, self._directory = db, day, directory
         self._last_event_id = None
+        self._snapshot_id = None
         self.day_label.setText(day.isoformat())
         self.directory_path.setText(directory)
         self.directory_path.home(False)
@@ -263,12 +266,13 @@ class FileChangesPage(QWidget):
         self._rows = []
         self.table.setRowCount(0)
         self._show_selection()
-        self.page_status.setText("正在读取文件变化…")
+        self.page_status.setText("正在读取留存文件的增长记录…")
         self.retry.hide()
         self.previous.setEnabled(False)
         self.next.setEnabled(False)
         read = partial(_read_page, self._signals, self._request, self._db,
-                       self._directory, self._day, page, self._last_event_id)
+                       self._directory, self._day, page, self._last_event_id,
+                       self._snapshot_id)
         QThreadPool.globalInstance().start(QRunnable.create(read))
 
     def _show_result(self, request: int, result) -> None:
@@ -280,6 +284,9 @@ class FileChangesPage(QWidget):
             self.previous.setEnabled(self._page > 0)
             return
 
+        if self._snapshot_id is not None and self._snapshot_id != result.snapshot_id:
+            self._page = 0
+        self._snapshot_id = result.snapshot_id
         self._last_event_id = result.last_event_id
         self._rows = result.rows
         self.table.setRowCount(len(self._rows))
@@ -305,10 +312,12 @@ class FileChangesPage(QWidget):
         self.previous.setEnabled(self._page > 0)
         self.next.setEnabled(result.has_more)
         if self._rows:
-            self.page_status.setText(f"第 {self._page + 1} 页 · {len(self._rows)} 条 · 按空间变化从大到小")
+            self.page_status.setText(f"第 {self._page + 1} 页 · {len(self._rows)} 条 · 最近一次完整扫描留存")
             self.table.setCurrentCell(0, 0)
+        elif not result.snapshot_id:
+            self.page_status.setText("完成一次完整扫描后即可查看留存文件的增长明细")
         else:
-            self.page_status.setText("该页暂无记录" if self._page else "这个目录当天暂无文件变化记录")
+            self.page_status.setText("该页暂无记录" if self._page else "这个目录当天暂无留存文件的增长记录")
         self._show_selection()
 
     def _selected_change(self) -> datafeed.FileChange | None:
