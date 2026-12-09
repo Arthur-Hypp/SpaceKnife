@@ -330,11 +330,9 @@ def volume_root(volume: str) -> str:
 
 
 def ensure_config_template(p: Path) -> None:
-    """Create a writable config.json template next to a packaged exe.
+    """Create a writable config.json under the packaged app's data folder.
 
-    Source runs never call this (the repo already ships config/config.json).
-    Packaged runs call it on first launch so config.json appears in the data
-    folder and the user can edit it; the on-disk copy is then authoritative.
+    Source runs use the built-in defaults until setup writes a local config.
     """
     if not getattr(sys, "frozen", False):
         return

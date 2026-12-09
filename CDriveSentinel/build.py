@@ -4,12 +4,9 @@
 
     python build.py
 
-Steps:
-  1. Require PyInstaller (pip install pyinstaller).
-  2. Clean previous build artifacts.
-  3. Run PyInstaller with CDriveSentinel.spec (onedir, two executables).
-  4. Verify both executables landed and that the GUI toolkit was not duplicated.
-  5. Ship a config template + README + LICENSE next to the exe.
+Install the build dependencies with python -m pip install -r requirements-build.txt.
+The script sets previous builds aside, runs PyInstaller, and ships a config
+example, the install scripts, and the documentation with the executables.
 
 Result: dist/CDriveSentinel/ is the folder to hand out / zip up. It contains
 three programs sharing one _internal/:
@@ -24,19 +21,20 @@ gets a console window, and closing that window terminates the process (0xC000013
 -- a background monitor that stops when someone tidies up the taskbar is not a
 background monitor.
 
-Neither ships a config/config.json: on first run the program writes one under
-its data folder (%PROGRAMDATA%\\CDriveSentinel when installed, the folder itself
-when portable.txt exists) so the user can edit it. Shipping a config.json next
-to the exe would make the tray read a different file than the daemon.
+The build ships config/config.default.json as a reference. The program keeps
+the editable config/config.json under its resolved data folder.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from src.p1_config import DEFAULT_CONFIG
 
 HERE = Path(__file__).resolve().parent
 DIST = HERE / "dist" / "CDriveSentinel"
@@ -67,11 +65,12 @@ def _retire(path: Path) -> Path | None:
 
 
 def main() -> int:
-    try:
-        import PyInstaller  # noqa: F401
-    except ImportError:
-        print("PyInstaller is required. Install it with:")
-        print("    python -m pip install pyinstaller")
+    missing_dependencies = [name for name in ("PyInstaller", "PySide6")
+                            if importlib.util.find_spec(name) is None]
+    if missing_dependencies:
+        print("Missing build dependencies: %s" % ", ".join(missing_dependencies),
+              file=sys.stderr)
+        print("    python -m pip install -r requirements-build.txt", file=sys.stderr)
         return 2
 
     print("[1/5] setting previous artifacts aside ...")
@@ -104,32 +103,20 @@ def main() -> int:
     total = sum(f.stat().st_size for f in DIST.rglob("*") if f.is_file())
     print("      folder size           %.0f MiB" % (total / 1024.0 / 1024.0))
     qt = DIST / "_internal" / "PySide6"
-    if qt.is_dir():
-        qsize = sum(f.stat().st_size for f in qt.rglob("*") if f.is_file())
-        print("      PySide6 (one copy)    %.0f MiB" % (qsize / 1024.0 / 1024.0))
+    qt_platform = qt / "plugins" / "platforms" / "qwindows.dll"
+    if not qt_platform.is_file():
+        print("ERROR: the build is missing the Qt Windows platform plugin",
+              file=sys.stderr)
+        return 3
+    qsize = sum(f.stat().st_size for f in qt.rglob("*") if f.is_file())
+    print("      PySide6 (one copy)    %.0f MiB" % (qsize / 1024.0 / 1024.0))
 
     print("[4/5] shipping config template and docs ...")
-    # Ship a template config as config/config.default.json. The app itself
-    # creates config/config.json on first run; this file documents the options.
-    # Machine-specific state (the setup flags, the scope this developer chose)
-    # is stripped: a template that says "setup_complete" would make a fresh
-    # install skip its own first-run wizard.
-    cfg_src = HERE / "config" / "config.json"
     cfg_dir = DIST / "config"
     cfg_dir.mkdir(parents=True, exist_ok=True)
-    if cfg_src.is_file():
-        try:
-            template = json.loads(cfg_src.read_text(encoding="utf-8"))
-            if isinstance(template, dict):
-                for key in ("setup_complete", "setup_profile", "setup_at"):
-                    template.pop(key, None)
-                (cfg_dir / "config.default.json").write_text(
-                    json.dumps(template, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8")
-            else:
-                shutil.copy2(cfg_src, cfg_dir / "config.default.json")
-        except (OSError, ValueError):
-            shutil.copy2(cfg_src, cfg_dir / "config.default.json")
+    (cfg_dir / "config.default.json").write_text(
+        json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8")
     for doc in ("README.md", "LICENSE"):
         src = HERE.parent / doc
         if src.is_file():
@@ -173,10 +160,10 @@ def main() -> int:
         "  CDriveSentinel.exe scan-now      （请求守护进程立刻扫一次）\n"
         "  CDriveSentinel.exe pause / resume\n"
         "  CDriveSentinel.exe selftest\n"
-        "  CDriveSentinel.exe report --day 2026-11-20 --top 20\n\n"
+        "  CDriveSentinel.exe report --top 20\n\n"
         "首次运行会自动生成配置与数据目录：\n"
-        "  安装版（推荐）：%PROGRAMDATA%\\CDriveSentinel\\config\\config.json 与 data\\\n"
-        "  绿色版：在本文件夹放一个空的 portable.txt，配置与数据就落在本目录。\n"
+        "  安装版使用安装时选择的数据目录。\n"
+        "  可移植运行时可在本目录放置空的 portable.txt。已有安装的数据目录优先。\n"
         "查看当前实际落点：CDriveSentinel.exe paths\n\n"
         "重要：面板与采集进程必须指向同一份数据。所以请不要把本文件夹直接放到\n"
         "某个还留有旧 data\\ 的位置 —— 装到 Program Files 或用绿色版即可。\n\n"
@@ -185,12 +172,12 @@ def main() -> int:
         "【推荐：一键安装，开机自动采集】\n"
         "  右键 setup.cmd -> 以管理员身份运行：一路自动完成。\n"
         "  它会把程序装到 Program Files，提示数据保存位置（建议选非 C: 盘），\n"
-        "  注册两个开机任务：后台采集 + 每天弹出昨天的日报，并让托盘随登录启动。\n"
+        "  注册后台采集和登录日报任务，并让托盘随登录启动。\n"
         "  卸载：以管理员身份运行 install.ps1 -Uninstall（默认保留历史数据）。\n"
         "  想换数据盘：CDriveSentinel.exe set-home --to D:\\CDriveSentinelData\n"
         "            然后手动把旧 data\\ 与 config\\ 拷过去、重启后台任务。\n\n"
         "以管理员身份运行可启用 USN 深读 / VSS 等完整功能。\n"
-        "完整说明见 README.md，设计与计量口径见 docs/DESIGN.md。\n",
+        "项目文档：https://github.com/Arthur-Hypp/SpaceKnife\n",
         encoding="utf-8")
 
     print("\nBuild complete: %s" % DIST)

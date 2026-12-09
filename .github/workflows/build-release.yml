@@ -45,8 +45,9 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install PyInstaller
-        run: python -m pip install --upgrade pip pyinstaller
+      - name: Install build dependencies
+        working-directory: CDriveSentinel
+        run: python -m pip install -r requirements-build.txt
 
       - name: Smoke test (source, read-only sandbox)
         working-directory: CDriveSentinel
